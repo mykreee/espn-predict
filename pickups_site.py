@@ -21,6 +21,16 @@ league = League(
     swid=os.getenv("SWID") or None,
 )
 players = league.free_agents(size=1000)
+
+# ESPN's list includes waiver players; ask which ones, and when they clear
+query = {"players": {"filterStatus": {"value": ["WAIVERS"]}, "limit": 500,
+                     "sortPercOwned": {"sortPriority": 1, "sortAsc": False}}}
+raw = league.espn_request.league_get(
+    params={"view": "kona_player_info", "scoringPeriodId": league.current_week},
+    headers={"x-fantasy-filter": json.dumps(query)})
+waivers = {e["id"]: e.get("waiverProcessDate") for e in raw.get("players", [])
+           if e.get("status") == "WAIVERS"}
+print(f"{len(waivers)} players on waivers")
 today = date.today()
 
 # NBA team -> upcoming games over the next 7 days
@@ -156,6 +166,8 @@ for i, p in enumerate(players):
         "injury": p.injuryStatus if isinstance(p.injuryStatus, str) else "",
         "owned": getattr(p, "percent_owned", None),
         "id": p.playerId,
+        "waiver": p.playerId in waivers,
+        "clears": waivers.get(p.playerId),
         "games": games,
         "log": game_log(p.playerId),
         "mates": [f"{n} ({s.replace('_', ' ')})" for n, s in injured.get(p.proTeam, {}).items() if n != p.name],
@@ -185,12 +197,12 @@ img{width:140px;display:block;margin:8px auto}
 </style>
 <h2>Free agent pickups</h2>
 <small>Game dates are US Eastern; tip-off times are your local time. Updated __NOW__ ET. Tap a player.</small>
-<nav><div id="views"></div><select id="day"></select><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button>
+<nav><div id="views"></div><select id="day"></select><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button><button id="wv">Waivers</button>
 <input id="q" placeholder="Search player or team"></nav>
 <div id="list"></div>
 <script>
 const players = __DATA__, views = __VIEWS__, cats = __CATS__;
-let view = "last_7", only = true, hide = false;
+let view = "last_7", only = true, hide = false, wv = false;
 const dayName = d => new Date(d + "T12:00:00").toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
 const tip = t => new Date(t).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"});
 const cols = ["MIN", "PTS", "REB", "AST", "STL", "BLK", "3PT", "FG", "FT"];
@@ -202,13 +214,13 @@ function draw() {
   const q = $("q").value.toLowerCase();
   const day = $("day").value;
   const on = p => p.games.find(g => g.d === day);
-  const rows = players.filter(p => (!only || on(p)) && (!hide || !["OUT", "SUSPENSION"].includes(p.injury)) && (p.name + " " + p.team).toLowerCase().includes(q))
+  const rows = players.filter(p => (wv ? p.waiver : !only || on(p)) && (!hide || !["OUT", "SUSPENSION"].includes(p.injury)) && (p.name + " " + p.team).toLowerCase().includes(q))
     .sort((a, b) => (b.stats[view]?.score ?? -99) - (a.stats[view]?.score ?? -99));
   $("list").innerHTML = rows.map((p, i) => {
     const s = p.stats[view];
     const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
     const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
-    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
+    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}${p.waiver ? `<br>On waivers, ${p.clears ? "clears " + esc(tip(p.clears)) : "clear time unknown"}` : ""}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
       <img loading="lazy" alt="" src="https://a.espncdn.com/i/headshots/nba/players/full/${p.id}.png" onerror="this.remove()">
       ${grid}<p><b>Teammates injured now</b><br>${p.mates.map(esc).join("<br>") || "None listed"}</p>
       <p><b>Game log</b> (swipe sideways)</p>${logTable(p)}
@@ -218,11 +230,13 @@ function draw() {
   document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
   $("only").className = only ? "on" : "";
   $("hide").className = hide ? "on" : "";
+  $("wv").className = wv ? "on" : "";
 }
 $("views").innerHTML = Object.entries(views).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join("");
 $("views").onclick = e => { if (e.target.dataset.v) { view = e.target.dataset.v; draw(); } };
 $("only").onclick = () => { only = !only; draw(); };
 $("q").oninput = draw;
+$("wv").onclick = () => { wv = !wv; draw(); };
 $("hide").onclick = () => { hide = !hide; draw(); };
 const todayET = new Date().toLocaleDateString("en-CA", {timeZone: "America/New_York"});
 const days = [...new Set(players.flatMap(p => p.games.map(g => g.d)))].sort().filter(d => d >= todayET);
