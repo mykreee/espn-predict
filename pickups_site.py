@@ -1,119 +1,140 @@
-"""Build pickups.html: tomorrow's best 8-cat free agents, with a toggle."""
-import html
+"""Build pickups.html: every free agent ranked for 8-cat, with game details."""
+import json
 import os
 import statistics as st
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from espn_api.basketball import League
 from espn_api.basketball.constant import PRO_TEAM_MAP
 
 YEAR = 2027  # ESPN's name for the 2026-27 season
-VIEWS = ["last_7", "projected"]  # Enter switches between them
-PUNT = set(filter(None, os.getenv("PUNT", "").split(",")))
+VIEWS = {"last_7": "Last 7", "projected": "Projected", "last_15": "Last 15", "total": "Season"}
 COUNTING = ["PTS", "REB", "AST", "STL", "BLK", "3PM"]
 PERCENT = {"FG%": ("FGM", "FGA"), "FT%": ("FTM", "FTA")}
 
 league = League(
     league_id=int(os.environ["LEAGUE_ID"]),
     year=YEAR,
-    espn_s2=os.getenv("ESPN_S2"),
-    swid=os.getenv("SWID"),
+    espn_s2=os.getenv("ESPN_S2") or None,
+    swid=os.getenv("SWID") or None,
 )
+players = league.free_agents(size=1000)
+today = date.today()
+tomorrow = today + timedelta(days=1)
 
-LABELS = {"last_7": "last 7 days", "projected": "ESPN projections"}
-
-tomorrow = date.today() + timedelta(days=1)
-free_agents = league.free_agents(size=200)
-
-# free_agents() doesn't attach schedules, so look them up by NBA team
-teams_playing = set()
+# NBA team -> upcoming games over the next 7 days
+schedule = {}
 for team_id, periods in league.pro_schedule.items():
-    for games in periods.values():
-        if any(date.fromtimestamp(g["date"] / 1000) == tomorrow for g in games):
-            teams_playing.add(PRO_TEAM_MAP[team_id])
+    games = []
+    for period in periods.values():
+        for g in period:
+            when = datetime.fromtimestamp(g["date"] / 1000)
+            if today < when.date() <= today + timedelta(days=7):
+                home = g.get("homeProTeamId") == team_id
+                other = g.get("awayProTeamId" if home else "homeProTeamId")
+                games.append((when, ("vs " if home else "@ ") + PRO_TEAM_MAP.get(other, "?")))
+    schedule[PRO_TEAM_MAP.get(team_id)] = sorted(games)
+
 
 def zscores(values):
     mean, sd = st.mean(values), st.pstdev(values) or 1
     return [(v - mean) / sd for v in values]
 
 
-def ranked(view):
-    pool = []
-    for p in free_agents:
-        avg = p.stats.get(f"{YEAR}_{view}", {}).get("avg")
-        if avg:
-            pool.append((p, avg))
-
+def scores(view):
+    pool = [(i, p.stats[f"{YEAR}_{view}"]["avg"]) for i, p in enumerate(players)
+            if p.stats.get(f"{YEAR}_{view}", {}).get("avg")]
     if not pool:
-        return []
-
-    scores = [0.0] * len(pool)
-    for cat in COUNTING:
-        if cat not in PUNT:
-            for i, z in enumerate(zscores([a.get(cat, 0) for _, a in pool])):
-                scores[i] += z
-
-    # Percentages are weighted by attempts, so 2-for-2 doesn't beat real volume
-    for cat, (made, att) in PERCENT.items():
-        if cat in PUNT:
-            continue
-        attempts = sum(a.get(att, 0) for _, a in pool)
-        base = sum(a.get(made, 0) for _, a in pool) / (attempts or 1)
-        impact = [a.get(made, 0) - base * a.get(att, 0) for _, a in pool]
-        for i, z in enumerate(zscores(impact)):
-            scores[i] += z
-
-    playing = [
-        (score, p, a)
-        for score, (p, a) in zip(scores, pool)
-        if p.injuryStatus not in ("OUT", "SUSPENSION")
-        and p.proTeam in teams_playing
-    ]
-    playing.sort(key=lambda x: x[0], reverse=True)
-
-    return playing[:10]
+        return {}
+    total = [0.0] * len(pool)
+    columns = [[a.get(c, 0) for _, a in pool] for c in COUNTING]
+    for made, att in PERCENT.values():
+        base = sum(a.get(made, 0) for _, a in pool) / (sum(a.get(att, 0) for _, a in pool) or 1)
+        columns.append([a.get(made, 0) - base * a.get(att, 0) for _, a in pool])
+    for column in columns:
+        total = [t + z for t, z in zip(total, zscores(column))]
+    return {i: (t, a) for t, (i, a) in zip(total, pool)}
 
 
-def table(view):
-    rows = ranked(view)
-    if not rows:
-        return "<p>No players or stats available.</p>"
-    cols = COUNTING + list(PERCENT)
-    out = "<tr><th>Player</th>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>"
-    for n, (score, p, a) in enumerate(rows, 1):
-        flag = " (DTD)" if p.injuryStatus == "DAY_TO_DAY" else ""
-        cells = "".join(f"<td>{a.get(c, 0):.1f}</td>" for c in COUNTING)
-        cells += "".join(f"<td>{a.get(c, 0):.3f}</td>" for c in PERCENT)
-        out += f"<tr><td>{n}. {html.escape(p.name)} ({p.proTeam}){flag}</td>{cells}</tr>"
-    return f"<div style='overflow-x:auto'><table>{out}</table></div>"
+ranked = {view: scores(view) for view in VIEWS}
+data = []
+for i, p in enumerate(players):
+    games = schedule.get(p.proTeam, [])
+    next_game = next((g for g in games if g[0].date() == tomorrow), None)
+    stats = {}
+    for view in VIEWS:
+        if i in ranked[view]:
+            score, a = ranked[view][i]
+            stats[view] = {"score": round(score, 1),
+                           **{c: round(a.get(c, 0), 1) for c in COUNTING},
+                           **{c: round(a.get(c, 0), 3) for c in PERCENT}}
+    data.append({
+        "name": p.name,
+        "team": p.proTeam,
+        "pos": getattr(p, "position", ""),
+        "injury": p.injuryStatus if isinstance(p.injuryStatus, str) else "",
+        "owned": getattr(p, "percent_owned", None),
+        "tomorrow": f"{next_game[1]}, {next_game[0]:%-I:%M %p} ET" if next_game else "",
+        "week": [f"{when:%a %-m/%-d}: {opp}" for when, opp in games],
+        "stats": stats,
+    })
 
-
-buttons = "".join(f"<button onclick=\"pick('{v}')\" id='b-{v}'>{LABELS[v]}</button>" for v in VIEWS)
-sections = "".join(f"<section id='{v}'>{table(v)}</section>" for v in VIEWS)
-page = f"""<!doctype html>
+PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pickups</title>
 <style>
-body {{ font-family: system-ui; margin: 12px; }}
-button {{ padding: 10px 16px; margin-right: 8px; font-size: 16px; }}
-button.on {{ background: #222; color: #fff; }}
-table {{ border-collapse: collapse; white-space: nowrap; }}
-th, td {{ padding: 6px 8px; border-bottom: 1px solid #ccc; text-align: right; }}
-td:first-child, th:first-child {{ text-align: left; position: sticky; left: 0; background: #fff; }}
-body {{ background: #fff; color: #222; }}
+body{font-family:system-ui;margin:0 auto;max-width:640px;padding:14px;background:#0f1115;color:#eee}
+h2{margin:4px 0}small,.dim{color:#9aa3b2}
+nav{position:sticky;top:0;background:#0f1115;padding:8px 0}
+button,input{font-size:15px;border-radius:20px;border:1px solid #333a47;background:#1a1e26;color:#eee;padding:8px 12px;margin:3px}
+button.on{background:#ff7a29;border-color:#ff7a29;color:#111}
+input{width:calc(100% - 34px)}
+details{background:#1a1e26;border-radius:12px;margin:8px 0;padding:12px}
+summary{list-style:none;display:flex;justify-content:space-between;gap:8px}
+.score{font-weight:700;color:#ff7a29}.tag{color:#ff6b6b;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0;text-align:center}
+.grid div{background:#242a35;border-radius:8px;padding:6px}
 </style>
-<h2>Pickups for {tomorrow}</h2>
-<p>{buttons}</p>
-{sections}
+<h2>Free agent pickups</h2>
+<small>Games for __DAY__. Updated __NOW__ ET. Tap a player.</small>
+<nav><div id="views"></div><button id="only" class="on">Plays tomorrow</button>
+<input id="q" placeholder="Search player or team"></nav>
+<div id="list"></div>
 <script>
-function pick(view) {{
-  document.querySelectorAll("section").forEach(s => s.hidden = s.id !== view);
-  document.querySelectorAll("button").forEach(b => b.className = b.id === "b-" + view ? "on" : "");
-}}
-pick("{VIEWS[0]}");
+const players = __DATA__, views = __VIEWS__, cats = __CATS__;
+let view = "last_7", only = true;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => "&#" + c.charCodeAt(0) + ";");
+const fmt = (c, v) => c.endsWith("%") ? v.toFixed(3) : v.toFixed(1);
+function draw() {
+  const q = $("q").value.toLowerCase();
+  const rows = players.filter(p => (!only || p.tomorrow) && (p.name + " " + p.team).toLowerCase().includes(q))
+    .sort((a, b) => (b.stats[view]?.score ?? -99) - (a.stats[view]?.score ?? -99));
+  $("list").innerHTML = rows.map((p, i) => {
+    const s = p.stats[view];
+    const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
+    const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
+    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(p.tomorrow || "no game tomorrow")}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
+      ${grid}<p><b>Next 7 days</b> (${p.week.length} games)<br>${p.week.map(esc).join("<br>") || "None"}</p>
+      ${p.owned == null ? "" : `<p class="dim">Rostered in ${p.owned}% of ESPN leagues</p>`}</details>`;
+  }).join("") || "<p>No players found.</p>";
+  document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
+  $("only").className = only ? "on" : "";
+}
+$("views").innerHTML = Object.entries(views).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join("");
+$("views").onclick = e => { if (e.target.dataset.v) { view = e.target.dataset.v; draw(); } };
+$("only").onclick = () => { only = !only; draw(); };
+$("q").oninput = draw;
+draw();
 </script>
 """
+
+page = (PAGE.replace("__DAY__", f"{tomorrow:%A %b %-d}")
+        .replace("__NOW__", f"{datetime.now():%b %-d, %-I:%M %p}")
+        .replace("__VIEWS__", json.dumps(VIEWS))
+        .replace("__CATS__", json.dumps(COUNTING + list(PERCENT)))
+        .replace("__DATA__", json.dumps(data).replace("<", "\\u003c")))
 with open("pickups.html", "w", encoding="utf-8") as f:
     f.write(page)
-print("Wrote pickups.html")
+print(f"Wrote pickups.html with {len(data)} players")
