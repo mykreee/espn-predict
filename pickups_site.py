@@ -72,7 +72,10 @@ def box_scores():
                     continue
                 line = dict(zip(labels, row["stats"]))
                 pid = int(row["athlete"]["id"])
-                minutes = int(float(line.get("MIN") or 0))
+                try:
+                    minutes = int(float(line.get("MIN")))
+                except (TypeError, ValueError):  # ESPN uses "--" for no data
+                    continue
                 if not minutes:
                     continue
                 played[pid] = (row["athlete"]["displayName"], minutes)
@@ -163,6 +166,8 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pickups</title>
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
 <style>
 body{font-family:system-ui;margin:0 auto;max-width:640px;padding:14px;background:#0f1115;color:#eee}
 h2{margin:4px 0}small,.dim{color:#9aa3b2}
