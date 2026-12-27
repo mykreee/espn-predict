@@ -24,7 +24,7 @@ jobs:
           LEAGUE_ID: ${{ secrets.LEAGUE_ID }}
           ESPN_S2: ${{ secrets.ESPN_S2 }}
           SWID: ${{ secrets.SWID }}
-      - run: mkdir site && cp pickups.html site/index.html && cp pickups.html site/pickups.html
+      - run: mkdir site && cp pickups.html site/index.html && cp pickups.html icon.png site/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
