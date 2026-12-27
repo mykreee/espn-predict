@@ -2,6 +2,8 @@
 import json
 import os
 import statistics as st
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 from espn_api.basketball import League
@@ -20,7 +22,6 @@ league = League(
 )
 players = league.free_agents(size=1000)
 today = date.today()
-tomorrow = today + timedelta(days=1)
 
 # NBA team -> upcoming games over the next 7 days
 schedule = {}
@@ -29,11 +30,71 @@ for team_id, periods in league.pro_schedule.items():
     for period in periods.values():
         for g in period:
             when = datetime.fromtimestamp(g["date"] / 1000)
-            if today < when.date() <= today + timedelta(days=7):
+            if today <= when.date() <= today + timedelta(days=7):
                 home = g.get("homeProTeamId") == team_id
                 other = g.get("awayProTeamId" if home else "homeProTeamId")
-                games.append((when, ("vs " if home else "@ ") + PRO_TEAM_MAP.get(other, "?")))
-    schedule[PRO_TEAM_MAP.get(team_id)] = sorted(games)
+                games.append({"d": f"{when:%Y-%m-%d}", "t": g["date"],
+                              "opp": ("vs " if home else "@ ") + PRO_TEAM_MAP.get(other, "?")})
+    schedule[PRO_TEAM_MAP.get(team_id)] = sorted(games, key=lambda x: x["t"])
+
+
+API = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/"
+LOG_DAYS = 30
+
+
+def get(path):
+    try:
+        with urllib.request.urlopen(API + path, timeout=20) as r:
+            return json.load(r)
+    except Exception as error:
+        print(f"Warning: {path}: {error}")
+        return {}
+
+
+def box_scores():
+    """Per player game logs, plus who played in each game, from ESPN box scores."""
+    days = [f"scoreboard?dates={today - timedelta(days=n):%Y%m%d}" for n in range(LOG_DAYS + 1)]
+    with ThreadPoolExecutor(8) as ex:
+        events = [e for board in ex.map(get, days) for e in board.get("events", [])
+                  if e["status"]["type"]["completed"]]
+        summaries = list(ex.map(get, [f"summary?event={e['id']}" for e in events]))
+    logs, games = {}, []
+    for event, summary in zip(events, summaries):
+        teams = summary.get("boxscore", {}).get("players", [])
+        abbrs = [t["team"]["abbreviation"] for t in teams]
+        for t in teams:
+            team = t["team"]["abbreviation"]
+            block = t["statistics"][0]
+            labels = block.get("labels") or block.get("names")
+            played = {}
+            for row in block["athletes"]:
+                if row.get("didNotPlay") or not row.get("stats"):
+                    continue
+                line = dict(zip(labels, row["stats"]))
+                pid = int(row["athlete"]["id"])
+                minutes = int(float(line.get("MIN") or 0))
+                if not minutes:
+                    continue
+                played[pid] = (row["athlete"]["displayName"], minutes)
+                logs.setdefault(pid, []).append({
+                    "when": event["date"], "team": team, "game": len(games),
+                    "opp": next((a for a in abbrs if a != team), "?"),
+                    **{k: line.get(k, "-") for k in
+                       ["MIN", "PTS", "REB", "AST", "STL", "BLK", "3PT", "FG", "FT"]}})
+            games.append((team, played))
+    print(f"Loaded {len(events)} finished games")
+    return logs, games
+
+
+def regulars(games):
+    """Who averages 20+ minutes for each team."""
+    latest, minutes = {}, {}
+    for team, played in reversed(games):  # oldest first
+        for pid, (name, m) in played.items():
+            latest[pid] = (team, name)
+            minutes.setdefault((pid, team), []).append(m)
+    return {pid: (team, name) for pid, (team, name) in latest.items()
+            if st.mean(minutes[pid, team]) >= 20}
 
 
 def zscores(values):
@@ -57,10 +118,27 @@ def scores(view):
 
 
 ranked = {view: scores(view) for view in VIEWS}
+logs, games_played = box_scores()
+stars = regulars(games_played)
+
+# Injured teammates right now, including players on fantasy rosters
+injured = {}
+for p in players + [p for t in league.teams for p in t.roster]:
+    if p.injuryStatus in ("OUT", "DAY_TO_DAY", "SUSPENSION"):
+        injured.setdefault(p.proTeam, {})[p.name] = p.injuryStatus
+
+
+def game_log(pid):
+    rows = sorted(logs.get(pid, []), key=lambda r: r["when"], reverse=True)
+    for r in rows:
+        team, played = games_played[r["game"]]
+        r["out"] = [name for other, (t, name) in stars.items()
+                    if t == team and other != pid and other not in played]
+    return [{k: v for k, v in r.items() if k not in ("game", "team")} for r in rows]
+
 data = []
 for i, p in enumerate(players):
     games = schedule.get(p.proTeam, [])
-    next_game = next((g for g in games if g[0].date() == tomorrow), None)
     stats = {}
     for view in VIEWS:
         if i in ranked[view]:
@@ -74,8 +152,10 @@ for i, p in enumerate(players):
         "pos": getattr(p, "position", ""),
         "injury": p.injuryStatus if isinstance(p.injuryStatus, str) else "",
         "owned": getattr(p, "percent_owned", None),
-        "tomorrow": f"{next_game[1]}, {next_game[0]:%-I:%M %p} ET" if next_game else "",
-        "week": [f"{when:%a %-m/%-d}: {opp}" for when, opp in games],
+        "id": p.playerId,
+        "games": games,
+        "log": game_log(p.playerId),
+        "mates": [f"{n} ({s.replace('_', ' ')})" for n, s in injured.get(p.proTeam, {}).items() if n != p.name],
         "stats": stats,
     })
 
@@ -87,51 +167,67 @@ PAGE = """<!doctype html>
 body{font-family:system-ui;margin:0 auto;max-width:640px;padding:14px;background:#0f1115;color:#eee}
 h2{margin:4px 0}small,.dim{color:#9aa3b2}
 nav{position:sticky;top:0;background:#0f1115;padding:8px 0}
-button,input{font-size:15px;border-radius:20px;border:1px solid #333a47;background:#1a1e26;color:#eee;padding:8px 12px;margin:3px}
+button,input,select{font-size:15px;border-radius:20px;border:1px solid #333a47;background:#1a1e26;color:#eee;padding:8px 12px;margin:3px}
 button.on{background:#ff7a29;border-color:#ff7a29;color:#111}
 input{width:calc(100% - 34px)}
 details{background:#1a1e26;border-radius:12px;margin:8px 0;padding:12px}
 summary{list-style:none;display:flex;justify-content:space-between;gap:8px}
 .score{font-weight:700;color:#ff7a29}.tag{color:#ff6b6b;font-size:12px}
+img{width:140px;display:block;margin:8px auto}
+.log{overflow-x:auto;max-height:260px}table{border-collapse:collapse;white-space:nowrap;font-size:13px}td,th{padding:5px 7px;border-bottom:1px solid #333a47;text-align:left}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0;text-align:center}
 .grid div{background:#242a35;border-radius:8px;padding:6px}
 </style>
 <h2>Free agent pickups</h2>
-<small>Games for __DAY__. Updated __NOW__ ET. Tap a player.</small>
-<nav><div id="views"></div><button id="only" class="on">Plays tomorrow</button>
+<small>Game dates are US Eastern; tip-off times are your local time. Updated __NOW__ ET. Tap a player.</small>
+<nav><div id="views"></div><select id="day"></select><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button>
 <input id="q" placeholder="Search player or team"></nav>
 <div id="list"></div>
 <script>
 const players = __DATA__, views = __VIEWS__, cats = __CATS__;
-let view = "last_7", only = true;
+let view = "last_7", only = true, hide = false;
+const dayName = d => new Date(d + "T12:00:00").toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
+const tip = t => new Date(t).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"});
+const cols = ["MIN", "PTS", "REB", "AST", "STL", "BLK", "3PT", "FG", "FT"];
+const logTable = p => p.log.length ? `<div class="log"><table><tr><th>Date</th><th>Opp</th>${cols.map(c => `<th>${c}</th>`).join("")}<th>Regulars who sat</th></tr>${p.log.map(g => `<tr><td>${new Date(g.when).toLocaleDateString("en-US", {timeZone: "America/New_York", month: "numeric", day: "numeric"})}</td><td>${esc(g.opp)}</td>${cols.map(c => `<td>${esc(g[c])}</td>`).join("")}<td>${esc(g.out.join(", ") || "-")}</td></tr>`).join("")}</table></div>` : `<p class="dim">No games in the last 30 days.</p>`;
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => "&#" + c.charCodeAt(0) + ";");
 const fmt = (c, v) => c.endsWith("%") ? v.toFixed(3) : v.toFixed(1);
 function draw() {
   const q = $("q").value.toLowerCase();
-  const rows = players.filter(p => (!only || p.tomorrow) && (p.name + " " + p.team).toLowerCase().includes(q))
+  const day = $("day").value;
+  const on = p => p.games.find(g => g.d === day);
+  const rows = players.filter(p => (!only || on(p)) && (!hide || !["OUT", "SUSPENSION"].includes(p.injury)) && (p.name + " " + p.team).toLowerCase().includes(q))
     .sort((a, b) => (b.stats[view]?.score ?? -99) - (a.stats[view]?.score ?? -99));
   $("list").innerHTML = rows.map((p, i) => {
     const s = p.stats[view];
     const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
     const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
-    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(p.tomorrow || "no game tomorrow")}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
-      ${grid}<p><b>Next 7 days</b> (${p.week.length} games)<br>${p.week.map(esc).join("<br>") || "None"}</p>
+    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
+      <img loading="lazy" alt="" src="https://a.espncdn.com/i/headshots/nba/players/full/${p.id}.png" onerror="this.remove()">
+      ${grid}<p><b>Teammates injured now</b><br>${p.mates.map(esc).join("<br>") || "None listed"}</p>
+      <p><b>Game log</b> (swipe sideways)</p>${logTable(p)}
+      <p><b>Upcoming</b><br>${p.games.map(g => esc(dayName(g.d) + " " + g.opp)).join("<br>") || "None"}</p>
       ${p.owned == null ? "" : `<p class="dim">Rostered in ${p.owned}% of ESPN leagues</p>`}</details>`;
   }).join("") || "<p>No players found.</p>";
   document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
   $("only").className = only ? "on" : "";
+  $("hide").className = hide ? "on" : "";
 }
 $("views").innerHTML = Object.entries(views).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join("");
 $("views").onclick = e => { if (e.target.dataset.v) { view = e.target.dataset.v; draw(); } };
 $("only").onclick = () => { only = !only; draw(); };
 $("q").oninput = draw;
+$("hide").onclick = () => { hide = !hide; draw(); };
+const todayET = new Date().toLocaleDateString("en-CA", {timeZone: "America/New_York"});
+const days = [...new Set(players.flatMap(p => p.games.map(g => g.d)))].sort().filter(d => d >= todayET);
+$("day").innerHTML = days.map(d => `<option value="${d}">${dayName(d)}</option>`).join("");
+$("day").onchange = draw;
 draw();
 </script>
 """
 
-page = (PAGE.replace("__DAY__", f"{tomorrow:%A %b %-d}")
-        .replace("__NOW__", f"{datetime.now():%b %-d, %-I:%M %p}")
+page = (PAGE.replace("__NOW__", f"{datetime.now():%b %-d, %-I:%M %p}")
         .replace("__VIEWS__", json.dumps(VIEWS))
         .replace("__CATS__", json.dumps(COUNTING + list(PERCENT)))
         .replace("__DATA__", json.dumps(data).replace("<", "\\u003c")))
