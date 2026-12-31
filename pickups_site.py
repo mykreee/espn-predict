@@ -61,6 +61,10 @@ def get(path):
         return {}
 
 
+def code(team):
+    return PRO_TEAM_MAP.get(int(team.get("id", 0)), team["abbreviation"])
+
+
 def box_scores():
     """Per player game logs, plus who played in each game, from ESPN box scores."""
     days = [f"scoreboard?dates={today - timedelta(days=n):%Y%m%d}" for n in range(LOG_DAYS + 1)]
@@ -71,9 +75,9 @@ def box_scores():
     logs, games = {}, []
     for event, summary in zip(events, summaries):
         teams = summary.get("boxscore", {}).get("players", [])
-        abbrs = [t["team"]["abbreviation"] for t in teams]
+        abbrs = [code(t["team"]) for t in teams]
         for t in teams:
-            team = t["team"]["abbreviation"]
+            team = code(t["team"])
             block = t["statistics"][0]
             labels = block.get("labels") or block.get("names")
             played = {}
@@ -149,6 +153,149 @@ def game_log(pid):
                     if t == team and other != pid and other not in played]
     return [{k: v for k, v in r.items() if k not in ("game", "team")} for r in rows]
 
+def made(value):
+    try:
+        return float(str(value).split("-")[0])
+    except ValueError:
+        return 0.0
+
+
+# What each team allows per game compared with the league average
+allowed, seen = {}, {}
+for rows in logs.values():
+    for r in rows:
+        totals = allowed.setdefault(r["opp"], dict.fromkeys(COUNTING, 0.0))
+        seen.setdefault(r["opp"], set()).add(r["game"])
+        for c in COUNTING:
+            totals[c] += made(r.get("3PT" if c == "3PM" else c))
+per_game = {t: {c: v / len(seen[t]) for c, v in totals.items()} for t, totals in allowed.items()}
+league_avg = {c: st.mean(v[c] for v in per_game.values()) if per_game else 0 for c in COUNTING}
+
+
+def estimate(player, matchup):
+    opp = matchup.split()[-1]
+    recent = [player.stats.get(f"{YEAR}_{v}", {}).get("avg") for v in ("last_7", "last_15")]
+    recent = [a for a in recent if a]
+    if not recent or player.injuryStatus in ("OUT", "SUSPENSION"):
+        return None
+    est = {k: st.mean(a.get(k, 0) for a in recent) for k in COUNTING + ["FGM", "FGA", "FTM", "FTA"]}
+    for c in COUNTING:
+        if opp in per_game and league_avg[c]:
+            factor = 1 + 0.5 * (per_game[opp][c] / league_avg[c] - 1)  # half weight
+            est[c] *= min(1.15, max(0.85, factor))
+
+    # How he did without the regulars who are out now, compared with when they played
+    out = {n for n, status in injured.get(player.proTeam, {}).items() if status != "DAY_TO_DAY"}
+    rows = logs.get(player.playerId, [])
+    without, with_them = [], []
+    for r in rows:
+        team, played = games_played[r["game"]]
+        if team != player.proTeam:
+            continue
+        sat = any(name in out and t == team and pid not in played for pid, (t, name) in stars.items())
+        (without if sat else with_them).append(r)
+    if len(without) >= 2 and len(with_them) >= 2:
+        weight = len(without) / (len(without) + 4)  # small samples count less
+        for c in COUNTING:
+            key = "3PT" if c == "3PM" else c
+            diff = st.mean(made(r[key]) for r in without) - st.mean(made(r[key]) for r in with_them)
+            est[c] = max(0, est[c] + weight * diff)
+    # How he has played in this arena compared with all his games
+    here = arena_games(player, matchup)
+    if here:
+        everything = [line for _, line in past[player.playerId]]
+        weight = len(here) / (len(here) + 10)  # few visits barely move it
+        for c in COUNTING:
+            diff = st.mean(stat(x, c) for x in here) - st.mean(stat(x, c) for x in everything)
+            est[c] = max(0, est[c] + weight * diff)
+    for pct, (m, a) in PERCENT.items():
+        est[pct] = est[m] / est[a] if est[a] else 0
+    return est
+
+
+LOG_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/"
+SEASONS = [YEAR - 2, YEAR - 1, YEAR]
+
+
+def history(pid):
+    """Every game over three seasons, tagged with the arena (home team's code)."""
+    rows = []
+    for season in SEASONS:
+        try:
+            with urllib.request.urlopen(f"{LOG_URL}{pid}/gamelog?season={season}", timeout=20) as r:
+                log = json.load(r)
+            labels, events = log.get("labels") or log["names"], log["events"]
+            for kind in log.get("seasonTypes", []):
+                if "preseason" in kind.get("displayName", "").lower():
+                    continue
+                for category in kind.get("categories", []):
+                    for item in category.get("events", []):
+                        info = events.get(item["eventId"])
+                        line = dict(zip(labels, item["stats"]))
+                        if not info or not made(line.get("MIN")):
+                            continue
+                        side = info.get("opponent" if info.get("atVs") == "@" else "team")
+                        if side:
+                            rows.append((code({"abbreviation": "?", **side}), line))
+        except Exception as error:
+            print(f"Warning: history {pid} {season}: {error}")
+    return pid, rows
+
+
+playing_ids = [p.playerId for p in players if schedule.get(p.proTeam)
+               and p.stats.get(f"{YEAR}_last_15", {}).get("avg")]
+with ThreadPoolExecutor(8) as ex:
+    past = dict(ex.map(history, playing_ids))
+print(f"Loaded {sum(map(len, past.values()))} past games for {len(past)} players")
+
+
+def arena_of(player, opp):
+    side, other = opp.split()
+    return other if side == "@" else player.proTeam
+
+
+def arena_games(player, opp):
+    arena = arena_of(player, opp)
+    return [line for where, line in past.get(player.playerId, []) if where == arena]
+
+
+def stat(line, c):
+    return made(line.get("3PT" if c == "3PM" else c))
+
+
+def rank(pool):
+    if not pool:
+        return {}
+    total = [0.0] * len(pool)
+    columns = [[a[c] for _, a in pool] for c in COUNTING]
+    for m, att in PERCENT.values():
+        base = sum(a[m] for _, a in pool) / (sum(a[att] for _, a in pool) or 1)
+        columns.append([a[m] - base * a[att] for _, a in pool])
+    for column in columns:
+        total = [t + z for t, z in zip(total, zscores(column))]
+    return {i: (t, a) for t, (i, a) in zip(total, pool)}
+
+
+matchups = {}
+for day in sorted({g["d"] for games in schedule.values() for g in games}):
+    pool = []
+    for i, p in enumerate(players):
+        game = next((g for g in schedule.get(p.proTeam, []) if g["d"] == day), None)
+        est = game and estimate(p, game["opp"])
+        if est:
+            pool.append((i, est))
+    for i, (score, a) in rank(pool).items():
+        matchups[i, day] = {"score": round(score, 1),
+                            **{c: round(a[c], 1) for c in COUNTING},
+                            **{c: round(a[c], 3) for c in PERCENT}}
+
+def arena_summary(player, opp):
+    here = arena_games(player, opp)
+    if not here:
+        return None
+    return {"n": len(here), **{c: round(st.mean(stat(x, c) for x in here), 1) for c in COUNTING}}
+
+
 data = []
 for i, p in enumerate(players):
     games = schedule.get(p.proTeam, [])
@@ -168,7 +315,7 @@ for i, p in enumerate(players):
         "id": p.playerId,
         "waiver": p.playerId in waivers,
         "clears": waivers.get(p.playerId),
-        "games": games,
+        "games": [{**g, "est": matchups.get((i, g["d"])), "arena": arena_summary(p, g["opp"])} for g in games],
         "log": game_log(p.playerId),
         "mates": [f"{n} ({s.replace('_', ' ')})" for n, s in injured.get(p.proTeam, {}).items() if n != p.name],
         "stats": stats,
@@ -214,15 +361,17 @@ function draw() {
   const q = $("q").value.toLowerCase();
   const day = $("day").value;
   const on = p => p.games.find(g => g.d === day);
+  const statsOf = p => view === "projected" ? on(p)?.est : p.stats[view];
   const rows = players.filter(p => (wv ? p.waiver : !only || on(p)) && (!hide || !["OUT", "SUSPENSION"].includes(p.injury)) && (p.name + " " + p.team).toLowerCase().includes(q))
-    .sort((a, b) => (b.stats[view]?.score ?? -99) - (a.stats[view]?.score ?? -99));
+    .sort((a, b) => (statsOf(b)?.score ?? -99) - (statsOf(a)?.score ?? -99));
   $("list").innerHTML = rows.map((p, i) => {
-    const s = p.stats[view];
+    const s = statsOf(p);
     const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
     const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
     return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}${p.waiver ? `<br>On waivers, ${p.clears ? "clears " + esc(tip(p.clears)) : "clear time unknown"}` : ""}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
       <img loading="lazy" alt="" src="https://a.espncdn.com/i/headshots/nba/players/full/${p.id}.png" onerror="this.remove()">
       ${grid}<p><b>Teammates injured now</b><br>${p.mates.map(esc).join("<br>") || "None listed"}</p>
+      ${on(p) ? `<p><b>Past 3 seasons in this arena</b><br>${on(p).arena ? `${on(p).arena.n} games: ` + cats.slice(0, 6).map(c => `${on(p).arena[c]} ${c}`).join(", ") : "No games found"}</p>` : ""}
       <p><b>Game log</b> (swipe sideways)</p>${logTable(p)}
       <p><b>Upcoming</b><br>${p.games.map(g => esc(dayName(g.d) + " " + g.opp)).join("<br>") || "None"}</p>
       ${p.owned == null ? "" : `<p class="dim">Rostered in ${p.owned}% of ESPN leagues</p>`}</details>`;
