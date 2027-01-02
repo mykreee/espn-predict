@@ -322,6 +322,27 @@ for i, p in enumerate(players):
         "stats": stats,
     })
 
+def roster_entry(p):
+    """Same details as a free agent card, for a player on a fantasy team."""
+    def line(a):
+        return {**{c: round(a.get(c, 0), 1) for c in COUNTING},
+                **{c: round(a.get(c, 0), 3) for c in PERCENT}}
+
+    games = []
+    for g in schedule.get(p.proTeam, []):
+        est = estimate(p, g["opp"])
+        games.append({**g, "est": line(est) if est else None, "arena": arena_summary(p, g["opp"])})
+    return {
+        "name": p.name, "team": p.proTeam, "pos": getattr(p, "position", ""),
+        "injury": p.injuryStatus if isinstance(p.injuryStatus, str) else "",
+        "owned": getattr(p, "percent_owned", None), "id": p.playerId,
+        "games": games, "log": game_log(p.playerId),
+        "mates": [f"{n} ({s.replace('_', ' ')})" for n, s in injured.get(p.proTeam, {}).items() if n != p.name],
+        "stats": {v: line(p.stats[f"{YEAR}_{v}"]["avg"]) for v in VIEWS
+                  if v != "projected" and p.stats.get(f"{YEAR}_{v}", {}).get("avg")},
+    }
+
+
 # Fantasy teams: add up each roster (IR spots left out)
 KEYS = COUNTING + ["FGM", "FGA", "FTM", "FTA"]
 
@@ -365,9 +386,7 @@ for day in sorted({g["d"] for games in schedule.values() for g in games}):
     team_days[day] = team_totals(lines)
 
 teams = [{"name": t.team_name,
-          "roster": [f"{p.name} ({p.proTeam})" + ("" if p.injuryStatus in ("ACTIVE", [], "") else f" {p.injuryStatus}")
-                     for p in t.roster],
-          "plays": [p.proTeam for p in active[i]],
+          "players": [roster_entry(p) for p in t.roster],
           "stats": {view: totals.get(i) for view, totals in team_views.items()},
           "days": {day: totals.get(i) for day, totals in team_days.items()}}
          for i, t in enumerate(league.teams)]
@@ -390,6 +409,7 @@ summary{list-style:none;display:flex;justify-content:space-between;gap:8px}
 .score{font-weight:700;color:#ff7a29}.tag{color:#ff6b6b;font-size:12px}
 img{width:140px;display:block;margin:8px auto}
 .log{overflow-x:auto;max-height:260px}table{border-collapse:collapse;white-space:nowrap;font-size:13px}td,th{padding:5px 7px;border-bottom:1px solid #333a47;text-align:left}
+details details{background:#242a35}details details .grid div{background:#1a1e26}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0;text-align:center}
 .grid div{background:#242a35;border-radius:8px;padding:6px}
 </style>
@@ -409,6 +429,20 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => "&#" + c.charCodeAt(0) + ";");
 const fmt = (c, v) => c.endsWith("%") ? v.toFixed(3) : v.toFixed(1);
 let tab = "fa";
+function card(p, rank) {
+    const day = $("day").value;
+    const on = p => p.games.find(g => g.d === day);
+    const s = view === "projected" ? on(p)?.est : p.stats[view];
+    const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
+    const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
+    return `<details><summary><span>${rank}<b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}${p.waiver ? `<br>On waivers, ${p.clears ? "clears " + esc(tip(p.clears)) : "clear time unknown"}` : ""}</small></span><span class="score">${s ? s.score ?? "" : "-"}</span></summary>
+      <img loading="lazy" alt="" src="https://a.espncdn.com/i/headshots/nba/players/full/${p.id}.png" onerror="this.remove()">
+      ${grid}<p><b>Teammates injured now</b><br>${p.mates.map(esc).join("<br>") || "None listed"}</p>
+      ${on(p) ? `<p><b>Past 3 seasons in this arena</b><br>${on(p).arena ? `${on(p).arena.n} games: ` + cats.slice(0, 6).map(c => `${on(p).arena[c]} ${c}`).join(", ") : "No games found"}</p>` : ""}
+      <p><b>Game log</b> (swipe sideways)</p>${logTable(p)}
+      <p><b>Upcoming</b><br>${p.games.map(g => esc(dayName(g.d) + " " + g.opp)).join("<br>") || "None"}</p>
+      ${p.owned == null ? "" : `<p class="dim">Rostered in ${p.owned}% of ESPN leagues</p>`}</details>`;
+}
 function drawTeams() {
   const day = $("day").value;
   const get = t => view === "projected" ? t.days[day] : t.stats[view];
@@ -417,7 +451,7 @@ function drawTeams() {
     const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No stats for this view.</p>`;
     const note = s ? `${s.count} ${view === "projected" ? "playing that day" : "healthy players counted"}` : "";
     return `<details><summary><span>${i + 1}. <b>${esc(t.name)}</b><br><small>${note}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
-      ${grid}<p><b>Roster</b><br>${t.roster.map(esc).join("<br>")}</p></details>`;
+      ${grid}<p><b>Roster</b> (tap a player)</p>${t.players.map(p => card(p, "")).join("")}</details>`;
   }).join("") || "<p>No teams found.</p>";
 }
 function draw() {
@@ -432,18 +466,7 @@ function draw() {
   const statsOf = p => view === "projected" ? on(p)?.est : p.stats[view];
   const rows = players.filter(p => (wv ? p.waiver : !only || on(p)) && (!hide || !["OUT", "SUSPENSION"].includes(p.injury)) && (p.name + " " + p.team).toLowerCase().includes(q))
     .sort((a, b) => (statsOf(b)?.score ?? -99) - (statsOf(a)?.score ?? -99));
-  $("list").innerHTML = rows.map((p, i) => {
-    const s = statsOf(p);
-    const tag = p.injury && p.injury !== "ACTIVE" ? ` <span class="tag">${esc(p.injury.replaceAll("_", " "))}</span>` : "";
-    const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No ${views[view]} stats.</p>`;
-    return `<details><summary><span>${i + 1}. <b>${esc(p.name)}</b>${tag}<br><small>${esc(p.team)} · ${esc(p.pos)} · ${esc(on(p) ? on(p).opp + ", " + tip(on(p).t) : "no game that day")}${p.waiver ? `<br>On waivers, ${p.clears ? "clears " + esc(tip(p.clears)) : "clear time unknown"}` : ""}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
-      <img loading="lazy" alt="" src="https://a.espncdn.com/i/headshots/nba/players/full/${p.id}.png" onerror="this.remove()">
-      ${grid}<p><b>Teammates injured now</b><br>${p.mates.map(esc).join("<br>") || "None listed"}</p>
-      ${on(p) ? `<p><b>Past 3 seasons in this arena</b><br>${on(p).arena ? `${on(p).arena.n} games: ` + cats.slice(0, 6).map(c => `${on(p).arena[c]} ${c}`).join(", ") : "No games found"}</p>` : ""}
-      <p><b>Game log</b> (swipe sideways)</p>${logTable(p)}
-      <p><b>Upcoming</b><br>${p.games.map(g => esc(dayName(g.d) + " " + g.opp)).join("<br>") || "None"}</p>
-      ${p.owned == null ? "" : `<p class="dim">Rostered in ${p.owned}% of ESPN leagues</p>`}</details>`;
-  }).join("") || "<p>No players found.</p>";
+  $("list").innerHTML = rows.map((p, i) => card(p, `${i + 1}. `)).join("") || "<p>No players found.</p>";
   document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
   $("only").className = only ? "on" : "";
   $("hide").className = hide ? "on" : "";
