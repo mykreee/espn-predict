@@ -425,6 +425,51 @@ for box in boxes:
         for k in KEYS:
             totals[index[team.team_id]][k] = float((got or {}).get(k, {}).get("value") or 0)
 
+def week_days(current, sp):
+    """Scoring days of this matchup week (same rules as the league website)."""
+    mp = getattr(league.settings, "matchup_periods", None) or {}
+    full = sorted(int(x) for x in (mp.get(str(current)) or mp.get(current) or []))
+    ids = getattr(league, "matchup_ids", None) or {}
+    played = sorted(int(x) for x in (ids.get(current) or []))
+    if len(full) > 1 and sp in full and all(d in full for d in played):
+        return full
+    return list(range(played[0], sp + 1)) if played else [sp]
+
+
+def use_live_totals():
+    """ESPN's matchup totals lag until a day is final, so add up each day's starters."""
+    current = int(league.currentMatchupPeriod)
+    sp = int(league.scoringPeriodId)
+    live = {}
+    days = [d for d in week_days(current, sp) if d <= sp]
+    for d in days:
+        for b in league.box_scores(scoring_period=d, matchup_total=False):
+            for team, lineup in ((b.home_team, b.home_lineup), (b.away_team, b.away_lineup)):
+                if not hasattr(team, "team_id"):
+                    continue
+                t = live.setdefault(team.team_id, dict.fromkeys(KEYS, 0.0))
+                for pl in lineup:
+                    if pl.slot_position in ("BE", "IR"):
+                        continue
+                    line = pl.points_breakdown or {}
+                    for k in KEYS:
+                        v = line.get(k, line.get("3PTM", 0) if k == "3PM" else 0)
+                        t[k] += float(v.get("value", 0) if isinstance(v, dict) else v or 0)
+    if all(team_id in live for team_id in index):
+        for team_id, i in index.items():
+            totals[i] = live[team_id]
+        print(f"Week totals built from {len(days)} days of box scores")
+    else:
+        print("Warning: daily box scores incomplete, using ESPN's matchup totals")
+
+
+if boxes:
+    try:
+        use_live_totals()
+    except Exception as error:
+        print(f"Warning: live totals failed, using ESPN's matchup totals: {error}")
+
+
 def score(h, a):
     """Categories won, lost and tied by team h against team a."""
     won = lost = tied = 0
