@@ -446,7 +446,14 @@ def week_rows():
     return rows
 
 
-standings["week"] = {"now": week_rows(), "days": {}}
+def week_totals():
+    """One row per team: name, then the 8 category totals."""
+    return [[t.team_name] + [round(totals[i][c]) for c in COUNTING]
+            + [round(totals[i][m] / totals[i][a], 4) if totals[i][a] else 0 for m, a in PERCENT.values()]
+            for i, t in enumerate(league.teams)] if boxes else []
+
+
+standings["week"] = {"now": week_rows(), "days": {}, "totals": week_totals(), "totalDays": {}}
 
 for day in sorted(d for d in team_days if d <= f"{week_end:%Y-%m-%d}") if boxes else []:
     for i, total in enumerate(totals):
@@ -464,6 +471,7 @@ for day in sorted(d for d in team_days if d <= f"{week_end:%Y-%m-%d}") if boxes 
                 table[j][n + 1] += result[n]
     standings["days"][day] = table
     standings["week"]["days"][day] = week_rows()
+    standings["week"]["totalDays"][day] = week_totals()
 
 PAGE = """<!doctype html>
 <meta charset="utf-8">
@@ -556,13 +564,23 @@ function drawMock() {
     }).join("")}</table></details>`;
   }).join("");
 }
+function ranked(title, rows) {
+  if (!rows?.length) return "";
+  const n = rows.length;
+  const full = rows.map(r => {
+    const ranks = cats.map((c, k) => 1 + rows.filter(o => o[k + 1] > r[k + 1]).length);
+    return { r, ranks, pts: ranks.reduce((a, b) => a + b, 0) };
+  }).sort((a, b) => a.pts - b.pts);
+  const color = k => `hsl(${120 * (n - k) / (n - 1 || 1)},55%,27%)`;
+  return `<details open><summary><b>${title}</b></summary><div style="overflow-x:auto"><table><tr><th>#</th><th>Team</th>${cats.map(c => `<th>${c}</th>`).join("")}<th>Pts</th></tr>${full.map(x => `<tr><td>${1 + full.filter(o => o.pts < x.pts).length}</td><td>${esc(x.r[0])}</td>${cats.map((c, k) => `<td style="background:${color(x.ranks[k])}">${c.endsWith("%") ? (100 * x.r[k + 1]).toFixed(2) + "%" : x.r[k + 1]}<sup>${x.ranks[k]}</sup></td>`).join("")}<td><b>${x.pts}</b></td></tr>`).join("")}</table></div><small>Each team is ranked in every category. Lowest total wins.</small></details>`;
+}
 function drawTable() {
   const day = $("day").value, later = standings.days[day];
   const pct = r => (r[1] + r[3] / 2) / (r[1] + r[2] + r[3] || 1);
   const show = (title, rows) => `<details open><summary><b>${title}</b></summary><table><tr><th>#</th><th>Team</th><th>W-L-T</th></tr>${[...rows].sort((a, b) => pct(b) - pct(a)).map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r[0])}</td><td>${r[1]}-${r[2]}-${r[3]}</td></tr>`).join("")}</table></details>`;
   const wk = (title, rows) => `<details open><summary><b>${title}</b></summary>${rows.map(m => `<p>${esc(m[0])} <span class="score">${m[2]}-${m[3]}-${m[4]}</span> vs ${esc(m[1])}</p>`).join("") || "<p class='dim'>No matchups found.</p>"}</details>`;
   const week = standings.week.days[day];
-  $("list").innerHTML = "<h3>This week</h3>" + wk("Score now", standings.week.now) + (week ? wk("Projected through " + dayName(day), week) : "") + "<h3>Season standings</h3>" + show("Now", standings.now) + (later ? show("Projected through " + dayName(day), later) : "<p class='dim'>Pick a day in this week to see a projection.</p>");
+  $("list").innerHTML = "<h3>This week</h3>" + ranked("Ranked now", standings.week.totals) + (standings.week.totalDays[day] ? ranked("Projected through " + dayName(day), standings.week.totalDays[day]) : "") + wk("Matchups now", standings.week.now) + (week ? wk("Matchups projected through " + dayName(day), week) : "") + "<h3>Season standings</h3>" + show("Now", standings.now) + (later ? show("Projected through " + dayName(day), later) : "<p class='dim'>Pick a day in this week to see a projection.</p>");
 }
 function draw() {
   $("tab-mock").className = tab === "mock" ? "on" : "";
