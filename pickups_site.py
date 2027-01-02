@@ -242,7 +242,8 @@ def history(pid):
     return pid, rows
 
 
-playing_ids = [p.playerId for p in players if schedule.get(p.proTeam)
+rostered = [p for t in league.teams for p in t.roster]
+playing_ids = [p.playerId for p in players + rostered if schedule.get(p.proTeam)
                and p.stats.get(f"{YEAR}_last_15", {}).get("avg")]
 with ThreadPoolExecutor(8) as ex:
     past = dict(ex.map(history, playing_ids))
@@ -321,6 +322,56 @@ for i, p in enumerate(players):
         "stats": stats,
     })
 
+# Fantasy teams: add up each roster (IR spots left out)
+KEYS = COUNTING + ["FGM", "FGA", "FTM", "FTA"]
+
+
+def team_totals(lines):
+    """lines: one list of player stat dicts per fantasy team."""
+    pool = []
+    for i, roster in enumerate(lines):
+        if roster:
+            a = {k: sum(x.get(k, 0) for x in roster) for k in KEYS}
+            for pct, (m, att) in PERCENT.items():
+                a[pct] = a[m] / a[att] if a[att] else 0
+            pool.append((i, a))
+    return {i: {"score": round(score, 1), "count": len(lines[i]),
+                **{c: round(a[c], 1) for c in COUNTING},
+                **{c: round(a[c], 3) for c in PERCENT}}
+            for i, (score, a) in rank(pool).items()}
+
+
+active = [[p for p in t.roster if getattr(p, "lineupSlot", "") != "IR"] for t in league.teams]
+team_views = {}
+for view in VIEWS:
+    if view != "projected":
+        team_views[view] = team_totals([
+            [p.stats[f"{YEAR}_{view}"]["avg"] for p in roster
+             if p.stats.get(f"{YEAR}_{view}", {}).get("avg")
+             and p.injuryStatus not in ("OUT", "SUSPENSION")]
+            for roster in active])
+
+team_days = {}
+for day in sorted({g["d"] for games in schedule.values() for g in games}):
+    lines = []
+    for roster in active:
+        ests = []
+        for p in roster:
+            game = next((g for g in schedule.get(p.proTeam, []) if g["d"] == day), None)
+            est = game and estimate(p, game["opp"])
+            if est:
+                ests.append(est)
+        lines.append(ests)
+    team_days[day] = team_totals(lines)
+
+teams = [{"name": t.team_name,
+          "roster": [f"{p.name} ({p.proTeam})" + ("" if p.injuryStatus in ("ACTIVE", [], "") else f" {p.injuryStatus}")
+                     for p in t.roster],
+          "plays": [p.proTeam for p in active[i]],
+          "stats": {view: totals.get(i) for view, totals in team_views.items()},
+          "days": {day: totals.get(i) for day, totals in team_days.items()}}
+         for i, t in enumerate(league.teams)]
+
 PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -344,11 +395,11 @@ img{width:140px;display:block;margin:8px auto}
 </style>
 <h2>Free agent pickups</h2>
 <small>Game dates are US Eastern; tip-off times are your local time. Updated __NOW__ ET. Tap a player.</small>
-<nav><div id="views"></div><select id="day"></select><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button><button id="wv">Waivers</button>
-<input id="q" placeholder="Search player or team"></nav>
+<nav><div><button id="tab-fa">Free agents</button><button id="tab-teams">Teams</button></div><div id="views"></div><select id="day"></select><span id="fa"><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button><button id="wv">Waivers</button>
+<input id="q" placeholder="Search player or team"></span></nav>
 <div id="list"></div>
 <script>
-const players = __DATA__, views = __VIEWS__, cats = __CATS__;
+const teams = __TEAMS__, players = __DATA__, views = __VIEWS__, cats = __CATS__;
 let view = "last_7", only = true, hide = false, wv = false;
 const dayName = d => new Date(d + "T12:00:00").toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
 const tip = t => new Date(t).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"});
@@ -357,7 +408,24 @@ const logTable = p => p.log.length ? `<div class="log"><table><tr><th>Date</th><
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => "&#" + c.charCodeAt(0) + ";");
 const fmt = (c, v) => c.endsWith("%") ? v.toFixed(3) : v.toFixed(1);
+let tab = "fa";
+function drawTeams() {
+  const day = $("day").value;
+  const get = t => view === "projected" ? t.days[day] : t.stats[view];
+  $("list").innerHTML = [...teams].sort((a, b) => (get(b)?.score ?? -99) - (get(a)?.score ?? -99)).map((t, i) => {
+    const s = get(t);
+    const grid = s ? `<div class="grid">${cats.map(c => `<div><small>${c}</small><br>${fmt(c, s[c])}</div>`).join("")}</div>` : `<p class="dim">No stats for this view.</p>`;
+    const note = s ? `${s.count} ${view === "projected" ? "playing that day" : "healthy players counted"}` : "";
+    return `<details><summary><span>${i + 1}. <b>${esc(t.name)}</b><br><small>${note}</small></span><span class="score">${s ? s.score : "-"}</span></summary>
+      ${grid}<p><b>Roster</b><br>${t.roster.map(esc).join("<br>")}</p></details>`;
+  }).join("") || "<p>No teams found.</p>";
+}
 function draw() {
+  $("tab-fa").className = tab === "fa" ? "on" : "";
+  $("tab-teams").className = tab === "teams" ? "on" : "";
+  $("fa").hidden = tab !== "fa";
+  document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
+  if (tab === "teams") return drawTeams();
   const q = $("q").value.toLowerCase();
   const day = $("day").value;
   const on = p => p.games.find(g => g.d === day);
@@ -385,6 +453,8 @@ $("views").innerHTML = Object.entries(views).map(([k, v]) => `<button data-v="${
 $("views").onclick = e => { if (e.target.dataset.v) { view = e.target.dataset.v; draw(); } };
 $("only").onclick = () => { only = !only; draw(); };
 $("q").oninput = draw;
+$("tab-fa").onclick = () => { tab = "fa"; draw(); };
+$("tab-teams").onclick = () => { tab = "teams"; draw(); };
 $("wv").onclick = () => { wv = !wv; draw(); };
 $("hide").onclick = () => { hide = !hide; draw(); };
 const todayET = new Date().toLocaleDateString("en-CA", {timeZone: "America/New_York"});
@@ -398,6 +468,7 @@ draw();
 page = (PAGE.replace("__NOW__", f"{datetime.now():%b %-d, %-I:%M %p}")
         .replace("__VIEWS__", json.dumps(VIEWS))
         .replace("__CATS__", json.dumps(COUNTING + list(PERCENT)))
+        .replace("__TEAMS__", json.dumps(teams).replace("<", "\\u003c"))
         .replace("__DATA__", json.dumps(data).replace("<", "\\u003c")))
 with open("pickups.html", "w", encoding="utf-8") as f:
     f.write(page)
