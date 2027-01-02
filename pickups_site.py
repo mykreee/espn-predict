@@ -287,6 +287,7 @@ for day in sorted({g["d"] for games in schedule.values() for g in games}):
             pool.append((i, est))
     for i, (score, a) in rank(pool).items():
         matchups[i, day] = {"score": round(score, 1),
+                            **{c: round(a.get(c, 0), 2) for c in ("FGM", "FGA", "FTM", "FTA")},
                             **{c: round(a[c], 1) for c in COUNTING},
                             **{c: round(a[c], 3) for c in PERCENT}}
 
@@ -305,6 +306,7 @@ for i, p in enumerate(players):
         if i in ranked[view]:
             score, a = ranked[view][i]
             stats[view] = {"score": round(score, 1),
+                           **{c: round(a.get(c, 0), 2) for c in ("FGM", "FGA", "FTM", "FTA")},
                            **{c: round(a.get(c, 0), 1) for c in COUNTING},
                            **{c: round(a.get(c, 0), 3) for c in PERCENT}}
     data.append({
@@ -325,7 +327,8 @@ for i, p in enumerate(players):
 def roster_entry(p):
     """Same details as a free agent card, for a player on a fantasy team."""
     def line(a):
-        return {**{c: round(a.get(c, 0), 1) for c in COUNTING},
+        return {**{c: round(a.get(c, 0), 2) for c in ("FGM", "FGA", "FTM", "FTA")},
+                **{c: round(a.get(c, 0), 1) for c in COUNTING},
                 **{c: round(a.get(c, 0), 3) for c in PERCENT}}
 
     games = []
@@ -391,6 +394,77 @@ teams = [{"name": t.team_name,
           "days": {day: totals.get(i) for day, totals in team_days.items()}}
          for i, t in enumerate(league.teams)]
 
+# Standings now, and projected through each day of this week (Mon-Sun)
+STARTERS = 10  # only this many players per team count each day
+most = "MOST" in str(getattr(league.settings, "scoring_type", ""))
+index = {t.team_id: i for i, t in enumerate(league.teams)}
+now_ms = datetime.now().timestamp() * 1000
+week_end = today + timedelta(days=6 - today.weekday())
+
+try:
+    boxes = [b for b in league.box_scores() if b.home_team in league.teams and b.away_team in league.teams]
+except Exception as error:
+    print(f"Warning: no current matchups: {error}")
+    boxes = []
+
+
+def remaining(i, day):
+    ests = []
+    for p in active[i]:
+        game = next((g for g in schedule.get(p.proTeam, []) if g["d"] == day and g["t"] > now_ms), None)
+        est = game and estimate(p, game["opp"])
+        if est:
+            ests.append(est)
+    return sorted(ests, key=lambda e: e["PTS"] + e["REB"] + e["AST"], reverse=True)[:STARTERS]
+
+
+standings = {"now": [[t.team_name, t.wins, t.losses, t.ties] for t in league.teams], "days": {}}
+totals = [dict.fromkeys(KEYS, 0.0) for _ in league.teams]
+for box in boxes:
+    for team, got in ((box.home_team, box.home_stats), (box.away_team, box.away_stats)):
+        for k in KEYS:
+            totals[index[team.team_id]][k] = float((got or {}).get(k, {}).get("value") or 0)
+
+def score(h, a):
+    """Categories won, lost and tied by team h against team a."""
+    won = lost = tied = 0
+    for c in COUNTING + list(PERCENT):
+        if c in PERCENT:
+            m, att = PERCENT[c]
+            x, y = (totals[j][m] / (totals[j][att] or 1) for j in (h, a))
+        else:
+            x, y = round(totals[h][c]), round(totals[a][c])
+        won, lost, tied = won + (x > y), lost + (x < y), tied + (x == y)
+    return won, lost, tied
+
+
+def week_rows():
+    rows = []
+    for box in boxes:
+        h, a = index[box.home_team.team_id], index[box.away_team.team_id]
+        rows.append([box.home_team.team_name, box.away_team.team_name, *score(h, a)])
+    return rows
+
+
+standings["week"] = {"now": week_rows(), "days": {}}
+
+for day in sorted(d for d in team_days if d <= f"{week_end:%Y-%m-%d}") if boxes else []:
+    for i, total in enumerate(totals):
+        for est in remaining(i, day):
+            for k in KEYS:
+                total[k] += est[k]
+    table = [row[:] for row in standings["now"]]
+    for box in boxes:
+        h, a = index[box.home_team.team_id], index[box.away_team.team_id]
+        won, lost, tied = score(h, a)
+        if most:
+            won, lost, tied = int(won > lost), int(lost > won), int(won == lost)
+        for j, result in ((h, (won, lost, tied)), (a, (lost, won, tied))):
+            for n in range(3):
+                table[j][n + 1] += result[n]
+    standings["days"][day] = table
+    standings["week"]["days"][day] = week_rows()
+
 PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -415,11 +489,12 @@ details details{background:#242a35}details details .grid div{background:#1a1e26}
 </style>
 <h2>Free agent pickups</h2>
 <small>Game dates are US Eastern; tip-off times are your local time. Updated __NOW__ ET. Tap a player.</small>
-<nav><div><button id="tab-fa">Free agents</button><button id="tab-teams">Teams</button></div><div id="views"></div><select id="day"></select><span id="fa"><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button><button id="wv">Waivers</button>
+<nav><div><button id="tab-fa">Free agents</button><button id="tab-teams">Teams</button><button id="tab-mock">Mock pickup</button><button id="tab-table">Table</button></div><div id="views"></div><select id="day"></select><span id="fa"><button id="only" class="on">Plays that day</button><button id="hide">Hide OUT</button><button id="wv">Waivers</button>
 <input id="q" placeholder="Search player or team"></span></nav>
+<div id="mock"><select id="mt"></select><select id="md"></select><select id="ma"></select></div>
 <div id="list"></div>
 <script>
-const teams = __TEAMS__, players = __DATA__, views = __VIEWS__, cats = __CATS__;
+const standings = __TABLE__, teams = __TEAMS__, players = __DATA__, views = __VIEWS__, cats = __CATS__;
 let view = "last_7", only = true, hide = false, wv = false;
 const dayName = d => new Date(d + "T12:00:00").toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
 const tip = t => new Date(t).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"});
@@ -454,12 +529,52 @@ function drawTeams() {
       ${grid}<p><b>Roster</b> (tap a player)</p>${t.players.map(p => card(p, "")).join("")}</details>`;
   }).join("") || "<p>No teams found.</p>";
 }
+const ks = ["PTS","REB","AST","STL","BLK","3PM","FGM","FGA","FTM","FTA"];
+function sum(list, day) {
+  const t = Object.fromEntries(ks.map(k => [k, 0]));
+  list.forEach(p => {
+    const s = view === "projected" ? p.games.find(g => g.d === day)?.est : p.stats[view];
+    if (s && !["OUT", "SUSPENSION"].includes(p.injury)) ks.forEach(k => t[k] += s[k] || 0);
+  });
+  t["FG%"] = t.FGA ? t.FGM / t.FGA : 0;
+  t["FT%"] = t.FTA ? t.FTM / t.FTA : 0;
+  return t;
+}
+const option = (v, text) => `<option value="${v}">${esc(text)}</option>`;
+function fillDrop() {
+  $("md").innerHTML = option("", "Drop: nobody") + teams[+$("mt").value || 0].players.map((p, i) => option(i, "Drop: " + p.name)).join("");
+}
+function drawMock() {
+  const roster = teams[+$("mt").value || 0].players, drop = $("md").value, add = $("ma").value;
+  const next = roster.filter((p, i) => drop === "" || i !== +drop).concat(add === "" ? [] : [players[+add]]);
+  const list = view === "projected" ? days : [null];
+  $("list").innerHTML = list.map(d => {
+    const a = sum(roster, d), b = sum(next, d);
+    return `<details open><summary><b>${d ? dayName(d) : views[view]}</b></summary><table><tr><th>Cat</th><th>Now</th><th>With move</th><th>Change</th></tr>${cats.map(c => {
+      const x = b[c] - a[c], n = c.endsWith("%") ? 3 : 1;
+      return `<tr><td>${c}</td><td>${a[c].toFixed(n)}</td><td>${b[c].toFixed(n)}</td><td style="color:${x > 0 ? "#5fd38a" : x < 0 ? "#ff6b6b" : "#9aa3b2"}">${x > 0 ? "+" : ""}${x.toFixed(n)}</td></tr>`;
+    }).join("")}</table></details>`;
+  }).join("");
+}
+function drawTable() {
+  const day = $("day").value, later = standings.days[day];
+  const pct = r => (r[1] + r[3] / 2) / (r[1] + r[2] + r[3] || 1);
+  const show = (title, rows) => `<details open><summary><b>${title}</b></summary><table><tr><th>#</th><th>Team</th><th>W-L-T</th></tr>${[...rows].sort((a, b) => pct(b) - pct(a)).map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r[0])}</td><td>${r[1]}-${r[2]}-${r[3]}</td></tr>`).join("")}</table></details>`;
+  const wk = (title, rows) => `<details open><summary><b>${title}</b></summary>${rows.map(m => `<p>${esc(m[0])} <span class="score">${m[2]}-${m[3]}-${m[4]}</span> vs ${esc(m[1])}</p>`).join("") || "<p class='dim'>No matchups found.</p>"}</details>`;
+  const week = standings.week.days[day];
+  $("list").innerHTML = "<h3>This week</h3>" + wk("Score now", standings.week.now) + (week ? wk("Projected through " + dayName(day), week) : "") + "<h3>Season standings</h3>" + show("Now", standings.now) + (later ? show("Projected through " + dayName(day), later) : "<p class='dim'>Pick a day in this week to see a projection.</p>");
+}
 function draw() {
+  $("tab-mock").className = tab === "mock" ? "on" : "";
+  $("tab-table").className = tab === "table" ? "on" : "";
+  $("mock").hidden = tab !== "mock";
   $("tab-fa").className = tab === "fa" ? "on" : "";
   $("tab-teams").className = tab === "teams" ? "on" : "";
   $("fa").hidden = tab !== "fa";
   document.querySelectorAll("#views button").forEach(b => b.className = b.dataset.v === view ? "on" : "");
   if (tab === "teams") return drawTeams();
+  if (tab === "mock") return drawMock();
+  if (tab === "table") return drawTable();
   const q = $("q").value.toLowerCase();
   const day = $("day").value;
   const on = p => p.games.find(g => g.d === day);
@@ -484,6 +599,13 @@ const todayET = new Date().toLocaleDateString("en-CA", {timeZone: "America/New_Y
 const days = [...new Set(players.flatMap(p => p.games.map(g => g.d)))].sort().filter(d => d >= todayET);
 $("day").innerHTML = days.map(d => `<option value="${d}">${dayName(d)}</option>`).join("");
 $("day").onchange = draw;
+$("tab-mock").onclick = () => { tab = "mock"; draw(); };
+$("tab-table").onclick = () => { tab = "table"; draw(); };
+$("mt").innerHTML = teams.map((t, i) => option(i, t.name)).join("");
+$("ma").innerHTML = option("", "Add: nobody") + players.map((p, i) => [p.name, i]).sort().map(([n, i]) => option(i, "Add: " + n)).join("");
+fillDrop();
+$("mt").onchange = () => { fillDrop(); draw(); };
+$("md").onchange = $("ma").onchange = draw;
 draw();
 </script>
 """
@@ -492,6 +614,7 @@ page = (PAGE.replace("__NOW__", f"{datetime.now():%b %-d, %-I:%M %p}")
         .replace("__VIEWS__", json.dumps(VIEWS))
         .replace("__CATS__", json.dumps(COUNTING + list(PERCENT)))
         .replace("__TEAMS__", json.dumps(teams).replace("<", "\\u003c"))
+        .replace("__TABLE__", json.dumps(standings).replace("<", "\\u003c"))
         .replace("__DATA__", json.dumps(data).replace("<", "\\u003c")))
 with open("pickups.html", "w", encoding="utf-8") as f:
     f.write(page)
